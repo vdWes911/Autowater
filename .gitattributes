@@ -1,0 +1,3 @@
+# Git for Windows would otherwise give these CRLF line endings, which break them in WSL
+Makefile text eol=lf
+*.sh     text eol=lf
