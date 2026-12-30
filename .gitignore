@@ -26,3 +26,9 @@ sdkconfig.*.old
 
 # Minification backups
 *.backup
+
+# Wi-Fi name and password. Copy src/wifi_config.example.h to make yours.
+src/wifi_config.h
+
+# Host test builds
+test/host/build/
