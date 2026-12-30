@@ -30,8 +30,10 @@ Your project now uses SPIFFS to store web files separately from firmware.
 
 ## 📚 Documentation
 
-- **SPIFFS_README.md** - Complete usage guide
-- **SPIFFS_IMPLEMENTATION.md** - What changed and how it works
+- **OTA_README.md** - Updating over Wi-Fi, including the first update from the old version
+- **web/README.md** - The web interface and its API
+- **SPIFFS_README.md** - Background on SPIFFS (file names there are out of date)
+- **SPIFFS_IMPLEMENTATION.md** - How SPIFFS was first added (file names there are out of date)
 
 ## 🔧 Troubleshooting
 
@@ -42,7 +44,7 @@ Your project now uses SPIFFS to store web files separately from firmware.
 - Run `pio run -t upload` to flash firmware with new partition table
 
 **Want to update just the HTML/CSS/JS?**
-- Edit files in `data/` folder
+- Edit files in the `web/` folder (`data/` is generated from it)
 - Run `pio run -t uploadfs`
 - Refresh browser (no firmware recompile needed!)
 

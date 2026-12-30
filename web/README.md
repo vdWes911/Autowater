@@ -1,35 +1,39 @@
-# Web Interface Files
+# Web interface
 
-This directory contains the web interface files for the Autowater ESP32 project.
+| File | What it is |
+|---|---|
+| `index.html` | The page shell. Asks for the status before anything else loads. |
+| `style.css` | All styling |
+| `app.js` | Every page: dashboard, routines, routine builder, settings, sign-in |
 
-## Files
+## Building
 
-- **index.html** - The main HTML page for the web interface
-- **style.css** - CSS styles for the UI with a modern dark theme
-- **app.js** - JavaScript for controlling relays and updating status
+Every `pio run` turns these into `data/`, which becomes the filesystem image. It minifies them, adds a
+version made from each file's contents (`/app.js?v=1a2b3c4d`), and gzips them. Browsers keep the CSS and
+JavaScript for good and only fetch them again when the version changes.
 
-## How It Works
+`npm run minify` does the same on its own and prints the sizes.
 
-These files are minified into the `data/` directory and then uploaded to the ESP32 SPIFFS partition using PlatformIO's `uploadfs` target. This link is defined in `platformio.ini` by the `data_dir = data` setting in the `[platformio]` section and integrated into the build via `spiffs_create_partition_image` in `CMakeLists.txt`. The web server then serves these minified files from the `/spiffs` mount point.
+Station names are in `ZONES` at the top of `app.js`. Their order matches `relay_pins` in
+`src/relay_controller.c`.
 
-## Making Changes
+## API
 
-You can edit these files directly with proper syntax highlighting and formatting. After making changes:
+Everything except `/api/login` needs the `session` cookie and answers 401 without it. Every POST also needs
+an `X-Autowater: 1` header, which other websites can't send.
 
-1.  **Minify and Build**: `pio run` (automatically runs `npm run minify`)
-2.  **Upload Firmware**: `pio run -t upload`
-3.  **Upload Web Files**: `pio run -t uploadfs` (This is required whenever web files are updated)
+| Request | What it does |
+|---|---|
+| `POST /api/login` `{"password", "remember"}` | Signs in. The first one ever sets the password. |
+| `POST /api/logout` or `/api/logout?all=1` | Signs out this browser, or all of them |
+| `GET /api/status` | Relays, plus `run` while a routine or timer queue is going |
+| `GET /api/relay?id=0&action=on` | On now, without queueing. Stops after 20 minutes. |
+| `GET /api/relay?id=0&action=off` | Off, and out of the queue |
+| `GET /api/relay?id=0&action=toggle` | Whichever of those applies |
+| `GET /api/relay?id=0&action=timed&duration=300` | Runs for that many seconds, or waits its turn |
+| `GET /api/routine/control?action=start&index=0` | Starts a routine. 409 if something is running. |
+| `GET /api/routine/control?action=skip` or `stop` | Works on routines and the timer queue |
+| `GET /api/routines`, `POST /api/routines` | Reads or replaces all routines |
+| `POST /api/ota?type=app` or `spiffs` | Installs an update and restarts |
 
-The `uploadfs` command will create a SPIFFS image from the `data/` directory and upload it to the ESP32.
-
-## API Endpoints
-
-The web interface communicates with these REST API endpoints:
-
-- `GET /api/status` - Get the status of all relays
-- `GET /api/relay?id=<relay_id>&action=<on|off|toggle>` - Control a specific relay
-
-## Development
-
-For development, you can use any text editor or IDE with HTML/CSS/JavaScript support. The files will have proper syntax highlighting and formatting, unlike when they were embedded directly in C code.
-
+`on`, `off`, `toggle`, `timed` and `control` all answer with the new status.
