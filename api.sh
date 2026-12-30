@@ -1,14 +1,18 @@
 #!/bin/bash
+# Usage: AUTOWATER_PASSWORD=... ./api.sh [path]
+# For example: ./api.sh "relay?id=0&action=timed&duration=300"
 
-ESP32_IP=192.168.0.26
+HOST=${AUTOWATER_HOST:-192.168.0.26}
+JAR=$(mktemp)
+trap 'rm -f "$JAR"' EXIT
 
-curl http://192.168.0.26/api/status
+# Passed through stdin, so the password doesn't show up in the process list
+printf '{"password":"%s"}' "$AUTOWATER_PASSWORD" |
+    curl -sf -c "$JAR" -H 'X-Autowater: 1' -d @- "http://$HOST/api/login" >/dev/null ||
+    { echo "Couldn't sign in" >&2; exit 1; }
 
-# Turn relay 0 ON
-#curl http://$ESP32_IP/api/relay?id=0&action=on
-#
-## Turn relay 1 OFF
-#curl http://$ESP32_IP/api/relay?id=1&action=off
-#
-## Toggle relay 2
-#curl http://$ESP32_IP/api/relay?id=2&action=toggle
+curl -s -b "$JAR" "http://$HOST/api/${1:-status}"
+echo
+
+# Sign out again, so scripts don't push browsers off the list of sessions
+curl -s -b "$JAR" -H 'X-Autowater: 1' -X POST "http://$HOST/api/logout" >/dev/null

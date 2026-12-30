@@ -4,108 +4,140 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/timers.h"
 #include "freertos/task.h"
 
+#define STEP_GAP_MS 500      // Pause between steps
+#define STEP_GRACE_MS 2000   // How late a relay timer may be before the runner steps in
+
+static const char *TAG = "RELAY";
+
+// Plants, Grass, Patio Grass, Front Lawn
 static const gpio_num_t relay_pins[NUM_RELAYS] = {(gpio_num_t) 6, (gpio_num_t) 7, (gpio_num_t) 5, (gpio_num_t) 10};
-// Adjust your GPIOs
-static relay_mode_t relay_modes[NUM_RELAYS] = {RELAY_MODE_OFF};
+static volatile relay_mode_t relay_modes[NUM_RELAYS] = {RELAY_MODE_OFF};
+static TickType_t relay_ends[NUM_RELAYS] = {0};
 static TimerHandle_t relay_timers[NUM_RELAYS] = {0};
 
-static routine_state_t routine_state = {0};
-static TaskHandle_t routine_task_handle = NULL;
-static bool skip_step_requested = false;
+// Everything below is shared by the web server and the runner task
+static SemaphoreHandle_t run_lock;
+static run_status_t run;
+static bool in_gap;          // Between steps, nothing running yet
+static TickType_t next_event; // End of the gap, or the latest a step may finish
 
-static void routine_task(void* pvParameters) {
-    ESP_LOGI("ROUTINE", "Routine '%s' started with %d steps", routine_state.name, routine_state.num_steps);
-    
-    for (int i = 0; i < routine_state.num_steps; i++) {
-        routine_state.current_step = i;
-        routine_step_t* step = &routine_state.steps[i];
-        
-        ESP_LOGI("ROUTINE", "Step %d: Watering %s for %d seconds", i + 1, step->name, step->duration_sec);
-        
-        relay_on_with_timer(step->relay_id, step->duration_sec);
-        
-        // Wait for step to complete or be skipped/stopped
-        uint32_t wait_time_ms = (step->duration_sec + 2) * 1000; // Add 2s buffer
-        uint32_t elapsed = 0;
-        
-        while (elapsed < wait_time_ms) {
-            if (skip_step_requested) {
-                ESP_LOGI("ROUTINE", "Step %d skipped", i + 1);
-                skip_step_requested = false;
-                relay_off(step->relay_id);
-                break;
-            }
-            
-            if (relay_get_mode(step->relay_id) == RELAY_MODE_OFF) {
-                // Timer finished naturally or relay was turned off externally
-                break;
-            }
-            
-            vTaskDelay(pdMS_TO_TICKS(100));
-            elapsed += 100;
-        }
-        
-        vTaskDelay(pdMS_TO_TICKS(500)); // Small gap between steps
-    }
-    
-    ESP_LOGI("ROUTINE", "Routine '%s' finished", routine_state.name);
-    routine_state.is_running = false;
-    routine_task_handle = NULL;
-    vTaskDelete(NULL);
+static bool reached(TickType_t when) {
+    return (int32_t)(xTaskGetTickCount() - when) >= 0;
 }
 
-bool relay_start_routine(const char* name, routine_step_t* steps, uint8_t num_steps) {
-    if (routine_state.is_running) {
-        return false;
-    }
-    
-    memset(&routine_state, 0, sizeof(routine_state_t));
-    strncpy(routine_state.name, name, sizeof(routine_state.name) - 1);
-    routine_state.num_steps = num_steps > MAX_ROUTINE_STEPS ? MAX_ROUTINE_STEPS : num_steps;
-    routine_state.is_running = true;
-    memcpy(routine_state.steps, steps, routine_state.num_steps * sizeof(routine_step_t));
-    
-    skip_step_requested = false;
-    xTaskCreate(routine_task, "routine_task", 4096, NULL, 5, &routine_task_handle);
-    return true;
+static void relay_off(uint8_t relay_num) {
+    xTimerStop(relay_timers[relay_num], 0);
+    gpio_set_level(relay_pins[relay_num], 1); // HIGH = OFF for active-low relays
+    relay_modes[relay_num] = RELAY_MODE_OFF;
+    ESP_LOGI(TAG, "Relay %d turned OFF", relay_num + 1);
 }
 
-void relay_stop_routine(void) {
-    if (!routine_state.is_running) return;
-    
-    ESP_LOGI("ROUTINE", "Stopping routine '%s'", routine_state.name);
-    
-    if (routine_task_handle) {
-        vTaskDelete(routine_task_handle);
-        routine_task_handle = NULL;
-    }
-    
-    // Turn off all relays
-    for (int i = 0; i < NUM_RELAYS; i++) {
-        relay_off(i);
-    }
-    
-    routine_state.is_running = false;
-}
+static void relay_on(uint8_t relay_num, relay_mode_t mode, uint32_t seconds) {
+    TickType_t ticks = pdMS_TO_TICKS(seconds * 1000);
+    relay_ends[relay_num] = xTaskGetTickCount() + ticks;
+    relay_modes[relay_num] = mode;
+    gpio_set_level(relay_pins[relay_num], 0); // LOW = ON for active-low relays
 
-void relay_skip_routine_step(void) {
-    if (routine_state.is_running) {
-        skip_step_requested = true;
+    // Changing the period also starts the timer
+    if (xTimerChangePeriod(relay_timers[relay_num], ticks, 0) != pdPASS) {
+        // Never leave water running without a cut-off
+        ESP_LOGE(TAG, "Relay %d has no timer, switching it off", relay_num + 1);
+        relay_off(relay_num);
+        return;
     }
-}
-
-routine_state_t* relay_get_routine_status(void) {
-    return &routine_state;
+    ESP_LOGI(TAG, "Relay %d turned ON for %u seconds", relay_num + 1, (unsigned int)seconds);
 }
 
 static void relay_timer_callback(TimerHandle_t xTimer) {
-    uint32_t relay_num = (uint32_t)pvTimerGetTimerID(xTimer);
-    ESP_LOGI("RELAY", "Relay %d safety timeout reached", (int)relay_num + 1);
-    relay_off(relay_num);
+    relay_off((uint8_t)(uintptr_t)pvTimerGetTimerID(xTimer));
 }
+
+// --- Runner. These helpers expect run_lock to be held. ---
+
+static run_step_t *current(void) {
+    return &run.steps[run.current_step];
+}
+
+static bool is_current(uint8_t relay_num) {
+    return run.kind != RUN_NONE && current()->relay_id == relay_num;
+}
+
+static void start_step(void) {
+    in_gap = false;
+    next_event = xTaskGetTickCount() + pdMS_TO_TICKS(current()->duration_sec * 1000 + STEP_GRACE_MS);
+    ESP_LOGI(TAG, "Step %d of %d", run.current_step + 1, run.num_steps);
+    relay_on(current()->relay_id, RELAY_MODE_TIMED, current()->duration_sec);
+}
+
+static void finish_step(void) {
+    if (!in_gap) relay_off(current()->relay_id);
+
+    if (run.current_step + 1 < run.num_steps) {
+        run.current_step++;
+    } else if (run.num_pending > 0) {
+        run.kind = RUN_QUEUE;
+        run.name[0] = '\0';
+        run.current_step = 0;
+        run.num_steps = run.num_pending;
+        memcpy(run.steps, run.pending, sizeof(run.pending));
+        run.num_pending = 0;
+    } else {
+        ESP_LOGI(TAG, "Run finished");
+        run.kind = RUN_NONE;
+        return;
+    }
+    in_gap = true;
+    next_event = xTaskGetTickCount() + pdMS_TO_TICKS(STEP_GAP_MS);
+}
+
+static void remove_at(run_step_t *steps, uint8_t *count, uint8_t i) {
+    memmove(&steps[i], &steps[i + 1], (*count - i - 1) * sizeof(run_step_t));
+    (*count)--;
+}
+
+// The timers still waiting: the rest of the queue, or those behind a routine
+static run_step_t *find_waiting(uint8_t relay_num) {
+    if (run.kind == RUN_QUEUE) {
+        for (int i = run.current_step + 1; i < run.num_steps; i++) {
+            if (run.steps[i].relay_id == relay_num) return &run.steps[i];
+        }
+    }
+    for (int i = 0; i < run.num_pending; i++) {
+        if (run.pending[i].relay_id == relay_num) return &run.pending[i];
+    }
+    return NULL;
+}
+
+static void drop_waiting(uint8_t relay_num) {
+    run_step_t *step = find_waiting(relay_num);
+    if (!step) return;
+    if (run.kind == RUN_QUEUE) {
+        remove_at(run.steps, &run.num_steps, step - run.steps);
+    } else {
+        remove_at(run.pending, &run.num_pending, step - run.pending);
+    }
+}
+
+static void runner_task(void *arg) {
+    while (1) {
+        xSemaphoreTake(run_lock, portMAX_DELAY);
+        if (run.kind != RUN_NONE) {
+            if (in_gap) {
+                if (reached(next_event)) start_step();
+            } else if (relay_modes[current()->relay_id] == RELAY_MODE_OFF || reached(next_event)) {
+                finish_step();
+            }
+        }
+        xSemaphoreGive(run_lock);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+// --- Public API ---
 
 void relay_init(void) {
     gpio_config_t io_conf = {
@@ -119,103 +151,115 @@ void relay_init(void) {
     for (int i = 0; i < NUM_RELAYS; i++) {
         io_conf.pin_bit_mask |= (1ULL << relay_pins[i]);
         gpio_set_level(relay_pins[i], 1); // Start with HIGH = OFF for active-low relays
-        relay_modes[i] = RELAY_MODE_OFF;
-
-        // Create timers but don't start them
-        char timer_name[16];
-        snprintf(timer_name, sizeof(timer_name), "relay_t%d", i);
-        relay_timers[i] = xTimerCreate(timer_name, pdMS_TO_TICKS(1000), pdFALSE, (void*)(uintptr_t)i, relay_timer_callback);
+        relay_timers[i] = xTimerCreate("relay", pdMS_TO_TICKS(1000), pdFALSE, (void *)(uintptr_t)i, relay_timer_callback);
     }
-
     gpio_config(&io_conf);
-    ESP_LOGI("RELAY", "Relay controller initialized");
+
+    run_lock = xSemaphoreCreateMutex();
+    xTaskCreate(runner_task, "runner", 4096, NULL, 5, NULL);
+    ESP_LOGI(TAG, "Relay controller initialized");
 }
 
-void relay_on(const uint8_t relay_num) {
+void relay_switch_on(uint8_t relay_num) {
     if (relay_num >= NUM_RELAYS) return;
-
-    // Turn on
-    gpio_set_level(relay_pins[relay_num], 0); // LOW = ON for active-low relays
-    relay_modes[relay_num] = RELAY_MODE_MANUAL;
-
-    // Start safety timer (20 minutes)
-    if (relay_timers[relay_num]) {
-        xTimerChangePeriod(relay_timers[relay_num], pdMS_TO_TICKS(MAX_ON_TIME_SEC * 1000), 0);
-        xTimerStart(relay_timers[relay_num], 0);
-    }
-
-    ESP_LOGI("RELAY", "Relay %d turned ON (Manual, 20m safety)", relay_num + 1);
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    drop_waiting(relay_num);
+    // A station that a run is already watering keeps its timer
+    if (!is_current(relay_num)) relay_on(relay_num, RELAY_MODE_MANUAL, MAX_ON_TIME_SEC);
+    xSemaphoreGive(run_lock);
 }
 
-void relay_off(const uint8_t relay_num) {
+void relay_switch_off(uint8_t relay_num) {
     if (relay_num >= NUM_RELAYS) return;
-
-    // Stop timer if running
-    if (relay_timers[relay_num]) {
-        xTimerStop(relay_timers[relay_num], 0);
-    }
-
-    gpio_set_level(relay_pins[relay_num], 1); // HIGH = OFF for active-low relays
-    relay_modes[relay_num] = RELAY_MODE_OFF;
-    ESP_LOGI("RELAY", "Relay %d turned OFF", relay_num + 1);
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    drop_waiting(relay_num);
+    relay_off(relay_num);
+    if (is_current(relay_num)) finish_step();
+    xSemaphoreGive(run_lock);
 }
 
-void relay_on_with_timer(const uint8_t relay_num, uint32_t seconds) {
+void relay_queue_timer(uint8_t relay_num, uint32_t seconds) {
     if (relay_num >= NUM_RELAYS) return;
-    
-    // Cap at maximum on time
-    if (seconds > MAX_ON_TIME_SEC) {
-        seconds = MAX_ON_TIME_SEC;
-    }
-
     if (seconds == 0) {
-        relay_off(relay_num);
+        relay_switch_off(relay_num);
         return;
     }
+    if (seconds > MAX_ON_TIME_SEC) seconds = MAX_ON_TIME_SEC;
 
-    // Turn on
-    gpio_set_level(relay_pins[relay_num], 0);
-    relay_modes[relay_num] = RELAY_MODE_TIMED;
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    run_step_t step = {.relay_id = relay_num, .duration_sec = seconds};
+    run_step_t *waiting = find_waiting(relay_num);
 
-    // Start/Restart timer
-    if (relay_timers[relay_num]) {
-        xTimerChangePeriod(relay_timers[relay_num], pdMS_TO_TICKS(seconds * 1000), 0);
-        xTimerStart(relay_timers[relay_num], 0);
-    }
-
-    ESP_LOGI("RELAY", "Relay %d turned ON for %u seconds", relay_num + 1, (unsigned int)seconds);
-}
-
-relay_mode_t relay_get_mode(const uint8_t relay_num) {
-    if (relay_num < NUM_RELAYS) return relay_modes[relay_num];
-    return RELAY_MODE_OFF;
-}
-
-bool relay_get_state(const uint8_t relay_num) {
-    if (relay_num < NUM_RELAYS) return relay_modes[relay_num] != RELAY_MODE_OFF;
-    return false;
-}
-
-uint32_t relay_get_remaining_time(const uint8_t relay_num) {
-    if (relay_num >= NUM_RELAYS || !relay_timers[relay_num]) return 0;
-    
-    if (xTimerIsTimerActive(relay_timers[relay_num]) == pdFALSE) return 0;
-
-    TickType_t expiry = xTimerGetExpiryTime(relay_timers[relay_num]);
-    TickType_t now = xTaskGetTickCount();
-    
-    if (expiry > now) {
-        return (expiry - now) / configTICK_RATE_HZ;
-    }
-    return 0;
-}
-
-void relay_toggle(const uint8_t relay_num) {
-    if (relay_num >= NUM_RELAYS) return;
-
-    if (relay_modes[relay_num] != RELAY_MODE_OFF) {
-        relay_off(relay_num);
+    if (run.kind == RUN_NONE) {
+        memset(&run, 0, sizeof(run));
+        run.kind = RUN_QUEUE;
+        run.num_steps = 1;
+        run.steps[0] = step;
+        start_step();
+    } else if (is_current(relay_num)) {
+        current()->duration_sec = seconds;
+        if (!in_gap) start_step();
+    } else if (waiting) {
+        waiting->duration_sec = seconds;
+    } else if (run.kind == RUN_ROUTINE) {
+        run.pending[run.num_pending++] = step; // One slot per station, so this always fits
     } else {
-        relay_on(relay_num);
+        if (run.num_steps == MAX_ROUTINE_STEPS) {
+            // Forget the oldest finished step. At most one step per station is unfinished.
+            remove_at(run.steps, &run.num_steps, 0);
+            run.current_step--;
+        }
+        run.steps[run.num_steps++] = step;
     }
+    xSemaphoreGive(run_lock);
+}
+
+relay_mode_t relay_get_mode(uint8_t relay_num) {
+    return relay_num < NUM_RELAYS ? relay_modes[relay_num] : RELAY_MODE_OFF;
+}
+
+uint32_t relay_get_remaining_time(uint8_t relay_num) {
+    if (relay_get_mode(relay_num) == RELAY_MODE_OFF) return 0;
+    int32_t left = (int32_t)(relay_ends[relay_num] - xTaskGetTickCount());
+    return left > 0 ? (left + configTICK_RATE_HZ - 1) / configTICK_RATE_HZ : 0;
+}
+
+bool relay_start_routine(const char *name, uint8_t index, const run_step_t *steps, uint8_t num_steps) {
+    if (num_steps == 0 || num_steps > MAX_ROUTINE_STEPS) return false;
+
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    bool idle = run.kind == RUN_NONE;
+    if (idle) {
+        memset(&run, 0, sizeof(run));
+        run.kind = RUN_ROUTINE;
+        run.routine_index = index;
+        strncpy(run.name, name, sizeof(run.name) - 1);
+        run.num_steps = num_steps;
+        memcpy(run.steps, steps, num_steps * sizeof(run_step_t));
+        start_step();
+    }
+    xSemaphoreGive(run_lock);
+    return idle;
+}
+
+void relay_skip_step(void) {
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    if (run.kind != RUN_NONE) finish_step();
+    xSemaphoreGive(run_lock);
+}
+
+void relay_stop_all(void) {
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    memset(&run, 0, sizeof(run));
+    for (int i = 0; i < NUM_RELAYS; i++) relay_off(i);
+    xSemaphoreGive(run_lock);
+}
+
+void relay_get_run_status(run_status_t *out) {
+    xSemaphoreTake(run_lock, portMAX_DELAY);
+    *out = run;
+    if (run.kind != RUN_NONE) {
+        out->step_remaining_sec = in_gap ? current()->duration_sec : relay_get_remaining_time(current()->relay_id);
+    }
+    xSemaphoreGive(run_lock);
 }
