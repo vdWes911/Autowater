@@ -16,6 +16,10 @@ Your project now uses SPIFFS to store web files separately from firmware.
 
 ## ⚡ Next Steps
 
+0. **Add your Wi-Fi details** (once per computer): copy `src/wifi_config.example.h` to
+   `src/wifi_config.h` and fill it in. Git ignores that file. Don't share `firmware.bin`,
+   because your details are inside it.
+
 1. **Build and upload firmware:**
    ```bash
    pio run -t upload
@@ -34,6 +38,10 @@ Your project now uses SPIFFS to store web files separately from firmware.
 - **web/README.md** - The web interface and its API
 - **SPIFFS_README.md** - Background on SPIFFS (file names there are out of date)
 - **SPIFFS_IMPLEMENTATION.md** - How SPIFFS was first added (file names there are out of date)
+
+## 🧪 Tests
+
+See [test/README.md](test/README.md). They run on your computer, no controller needed.
 
 ## 🔧 Troubleshooting
 

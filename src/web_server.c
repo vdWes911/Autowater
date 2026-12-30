@@ -19,6 +19,11 @@
 
 #define MAX_BODY 4096
 
+// cJSON parses nested lists recursively, and anyone on the network can post to
+// /api/login. Its default limit of 1000 levels would overflow the server's stack.
+// Set in the top CMakeLists.txt.
+_Static_assert(CJSON_NESTING_LIMIT <= 10, "CJSON_NESTING_LIMIT is too high for the web server's stack");
+
 static const char *TAG = "WEB";
 
 esp_err_t init_spiffs(void) {
@@ -409,7 +414,7 @@ static esp_err_t dispatch(httpd_req_t *req) {
     return route->handler(req);
 }
 
-void web_server_start(void) {
+esp_err_t web_server_start(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = NUM_ROUTES;
     config.stack_size = 8192;
@@ -417,9 +422,10 @@ void web_server_start(void) {
 
     auth_init();
     httpd_handle_t server = NULL;
-    if (httpd_start(&server, &config) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start the web server");
-        return;
+    esp_err_t err = httpd_start(&server, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start the web server (%s)", esp_err_to_name(err));
+        return err;
     }
     for (int i = 0; i < NUM_ROUTES; i++) {
         httpd_uri_t uri = {
@@ -431,4 +437,5 @@ void web_server_start(void) {
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uri));
     }
     ESP_LOGI(TAG, "Web server started");
+    return ESP_OK;
 }

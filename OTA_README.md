@@ -33,4 +33,6 @@ Use Settings on the web page. If a change touches both, install the firmware fir
 - **Firmware upload fails:** the old firmware keeps running.
 - **Forgotten password:** erase the flash over USB and install everything again. This also erases your
   routines.
-- **New firmware starts but can't get online:** install over USB. It doesn't roll back on its own.
+- **New firmware starts but can't get online:** wait. After 5 minutes it goes back to the previous firmware,
+  and it also does if it restarts before then. This needs a bootloader built with rollback, which only a USB
+  install puts on the controller.

@@ -1,3 +1,6 @@
+#if !__has_include("wifi_config.h")
+#error "Wi-Fi details are missing. Copy src/wifi_config.example.h to src/wifi_config.h and fill them in."
+#endif
 #include "wifi_config.h"
 #include "wifi_manager.h"
 #include "esp_wifi.h"
@@ -7,18 +10,25 @@
 #include <string.h>
 
 static const char *TAG = "WIFI";
+static volatile bool connected;
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        connected = false;
         ESP_LOGI(TAG, "Disconnected. Reconnecting...");
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        connected = true;
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
     }
+}
+
+bool wifi_is_connected(void) {
+    return connected;
 }
 
 void wifi_init_sta(void) {

@@ -1,0 +1,9 @@
+# The settings this project chooses itself. ESP-IDF combines them with its own defaults
+# to generate sdkconfig.<board>. A value already in that file wins over this one, so
+# after a change here, delete sdkconfig.<board> and build again.
+
+# Go back to the previous firmware if an update doesn't come online (see src/main.c)
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# The relay cut-off timers log from the timer task
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=4096
